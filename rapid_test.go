@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -463,33 +465,70 @@ func TestWildcardCmdHelperProcess(t *testing.T) {
 		}
 		wp.Output <- wo
 	}
+	var inputWg sync.WaitGroup
+	if fn := os.Getenv("WILDCARD_INPUTS"); fn != "" {
+		f, err := os.Create(fn)
+		if err != nil {
+			os.Exit(2)
+		}
+		inputWg.Add(1)
+		go func() {
+			defer inputWg.Done()
+			defer f.Close()
+			enc := json.NewEncoder(f)
+			for in := range wp.Input {
+				enc.Encode(in)
+			}
+		}()
+	}
 	workerPool = wp
 	wildcardCmd("example.com")
+	inputWg.Wait()
 	os.Exit(0)
 }
 
-func runWildcardHelper(t *rapid.T, seq []wildOut) (string, string) {
+func runWildcardHelper(t *rapid.T, seq []wildOut) (string, string, []WorkerInput) {
 	data, err := json.Marshal(seq)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
 	fn := rapidTempFile(t, string(data))
 	defer os.Remove(fn)
+	inFn := rapidTempFile(t, "")
+	defer os.Remove(inFn)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestWildcardCmdHelperProcess$")
-	cmd.Env = append(os.Environ(), "GO_WANT_WILDCARD_HELPER=1", "WILDCARD_OUTPUTS="+fn)
+	cmd.Env = append(os.Environ(), "GO_WANT_WILDCARD_HELPER=1", "WILDCARD_OUTPUTS="+fn, "WILDCARD_INPUTS="+inFn)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 	err = cmd.Run()
+	verdict := "harness-error"
 	if err == nil {
-		return "wildcard", buf.String()
+		verdict = "wildcard"
+	} else if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+		verdict = "no-wildcard"
 	}
-	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
-		return "no-wildcard", buf.String()
+	var inputs []WorkerInput
+	if verdict == "wildcard" {
+		f, ferr := os.Open(inFn)
+		if ferr != nil {
+			t.Fatalf("open inputs: %v", ferr)
+		}
+		defer f.Close()
+		dec := json.NewDecoder(f)
+		for {
+			var in WorkerInput
+			if derr := dec.Decode(&in); derr == io.EOF {
+				break
+			} else if derr != nil {
+				t.Fatalf("decode input: %v", derr)
+			}
+			inputs = append(inputs, in)
+		}
 	}
-	return "harness-error", buf.String()
+	return verdict, buf.String(), inputs
 }
 
 // Differential: wildcardCmd's verdict against wildcardModel over
@@ -515,12 +554,31 @@ func TestRapidWildcardCmdDifferential(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		seq := rapid.SliceOfN(genOut, 0, 6).Draw(t, "seq")
 		want := wildcardModel(seq)
-		got, output := runWildcardHelper(t, seq)
+		got, output, inputs := runWildcardHelper(t, seq)
 		if got == "harness-error" {
 			t.Fatalf("helper failed: %s", output)
 		}
 		if got != want {
 			t.Fatalf("seq %+v: verdict %q, want %q (output: %s)", seq, got, want, output)
+		}
+		if got == "wildcard" {
+			if len(inputs) != 100 {
+				t.Fatalf("seq %+v: %d requests, want 100", seq, len(inputs))
+			}
+			for _, in := range inputs {
+				if in.Type != dns.TypeA {
+					t.Fatalf("request type %d, want A", in.Type)
+				}
+				label := strings.TrimSuffix(in.Name, ".example.com.")
+				if label == in.Name || len(label) != 5 {
+					t.Fatalf("bad query name %q", in.Name)
+				}
+				for _, c := range label {
+					if !strings.ContainsRune(randalphaAlphabet, c) {
+						t.Fatalf("query name %q: out-of-alphabet char %q", in.Name, c)
+					}
+				}
+			}
 		}
 	})
 }

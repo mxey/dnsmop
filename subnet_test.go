@@ -2,12 +2,17 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"math/big"
 	"math/rand"
 	"net"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/quick"
+
+	"github.com/miekg/dns"
 )
 
 // modelIncrementIP is the brute-force reference: interpret the 16-byte
@@ -100,6 +105,73 @@ func TestIncrementIPBoundaryGrid(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Errorf("incrementIP(%s) = %s, want %s", tc, got, want)
 		}
+	}
+}
+
+func captureStdout(t *testing.T, f func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	done := make(chan string)
+	go func() {
+		var buf bytes.Buffer
+		io.Copy(&buf, r)
+		done <- buf.String()
+	}()
+	f()
+	w.Close()
+	os.Stdout = old
+	out := <-done
+	r.Close()
+	return out
+}
+
+// End-to-end subnetCmd against a mock pool: exact reverse-DNS request
+// names (literal expectations), PTR type, and answer/error printing.
+func TestSubnetCmdEndToEnd(t *testing.T) {
+	old := workerPool
+	defer func() { workerPool = old }()
+	wp := &WorkerPool{Input: make(chan WorkerInput, 16), Output: make(chan WorkerOutput, 4)}
+	workerPool = wp
+	wp.Output <- WorkerOutput{
+		Name:   "1.0.168.192.in-addr.arpa.",
+		Answer: []dns.RR{&dns.PTR{Ptr: "host.example.com."}},
+	}
+	wp.Output <- WorkerOutput{Name: "2.0.168.192.in-addr.arpa.", Error: &DNSError{Rcode: dns.RcodeServerFailure}}
+
+	stdout := captureStdout(t, func() { subnetCmd("192.168.0.0/30") })
+
+	var got []WorkerInput
+	for in := range wp.Input {
+		got = append(got, in)
+	}
+	wantNames := []string{
+		"0.0.168.192.in-addr.arpa.",
+		"1.0.168.192.in-addr.arpa.",
+		"2.0.168.192.in-addr.arpa.",
+		"3.0.168.192.in-addr.arpa.",
+	}
+	if len(got) != len(wantNames) {
+		t.Fatalf("got %d requests, want %d: %v", len(got), len(wantNames), got)
+	}
+	for i, name := range wantNames {
+		if got[i].Name != name {
+			t.Errorf("request %d Name = %q, want %q", i, got[i].Name, name)
+		}
+		if got[i].Type != dns.TypePTR {
+			t.Errorf("request %d Type = %d, want PTR", i, got[i].Type)
+		}
+	}
+	if !strings.Contains(stdout, "1.0.168.192.in-addr.arpa. host.example.com.") {
+		t.Errorf("stdout missing PTR answer line: %q", stdout)
+	}
+	if !strings.Contains(stdout, "2.0.168.192.in-addr.arpa. SERVFAIL") {
+		t.Errorf("stdout missing error line: %q", stdout)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -85,21 +86,38 @@ func (wp *WorkerPool) Shutdown() {
 
 func (wp *WorkerPool) worker() {
 	c := new(dns.Client)
+	if wp.conf.Timeout > 0 {
+		c.Timeout = time.Duration(wp.conf.Timeout) * time.Second
+	}
 
 	for in := range wp.Input {
 		m := new(dns.Msg)
 		m.SetQuestion(in.Name, in.Type)
 		m.MsgHdr.RecursionDesired = true
 
+		if len(wp.conf.Servers) == 0 {
+			wp.Output <- WorkerOutput{Name: in.Name, Error: fmt.Errorf("no DNS servers configured")}
+			continue
+		}
+
+		attempts := wp.conf.Attempts
+		if attempts < 1 {
+			attempts = 1
+		}
+
 		var r *dns.Msg
-		for {
+		var err error
+		for i := 0; i < attempts; i++ {
 			srv := wp.conf.Servers[rand.Intn(len(wp.conf.Servers))]
-			var err error
 			r, _, err = c.Exchange(m, srv+":"+wp.conf.Port)
 
 			if err == nil {
 				break
 			}
+		}
+		if err != nil {
+			wp.Output <- WorkerOutput{Name: in.Name, Error: err}
+			continue
 		}
 
 		if r.Rcode == dns.RcodeSuccess {
