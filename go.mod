@@ -2,7 +2,10 @@ module github.com/mxey/dnsmop
 
 go 1.18
 
-require github.com/miekg/dns v1.1.50
+require (
+	github.com/miekg/dns v1.1.50
+	pgregory.net/rapid v0.5.3
+)
 
 require (
 	golang.org/x/mod v0.4.2 // indirect

@@ -35,6 +35,7 @@ func wildcardCmd(dom string) {
 	}()
 
 	var prev net.IP
+	seenA := false
 
 	for out, ok := <-workerPool.Output; ok; out, ok = <-workerPool.Output {
 		if out.Error == nil {
@@ -43,6 +44,7 @@ func wildcardCmd(dom string) {
 					switch {
 					case prev == nil:
 						prev = rr.A
+						seenA = true
 					case !rr.A.Equal(prev):
 						noWildcard("different addresses:" + prev.String() + " " + rr.A.String())
 					}
@@ -57,5 +59,8 @@ func wildcardCmd(dom string) {
 		}
 	}
 
+	if !seenA {
+		noWildcard("no A records")
+	}
 	fmt.Println("wildcard")
 }
