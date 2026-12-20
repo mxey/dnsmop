@@ -20,6 +20,8 @@ func incrementIP(a net.IP) net.IP {
 
 			break
 		}
+
+		a[i] = 0
 	}
 	return a
 }

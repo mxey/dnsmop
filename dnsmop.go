@@ -64,7 +64,15 @@ func (wp *WorkerPool) loadServers(fn string) error {
 		return err
 	}
 
-	c.Servers = strings.Split(string(b), "\n")
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			c.Servers = append(c.Servers, line)
+		}
+	}
+	if len(c.Servers) == 0 {
+		return fmt.Errorf("no DNS servers found in %s", fn)
+	}
 	wp.conf = c
 	return nil
 }
